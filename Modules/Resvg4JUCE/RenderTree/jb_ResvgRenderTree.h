@@ -37,7 +37,7 @@ enum class ImageRenderingMode
 
 struct Options
 {
-    double dpi = 96;
+    float dpi = 96.0f;
 
     ShapeRenderingMode shapeRendering = ShapeRenderingMode::geometricPrecision;
 
@@ -67,7 +67,7 @@ public:
     RenderTree();
 
     /** Creates a render tree with a custom DPI preference */
-    RenderTree (double dpi);
+    RenderTree (float dpi);
 
     /** Creates a render tree with custom options */
     RenderTree (const Options& renderingOptions);

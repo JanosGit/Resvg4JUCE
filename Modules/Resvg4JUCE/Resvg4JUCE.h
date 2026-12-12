@@ -26,7 +26,7 @@ file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
   dependencies:     juce_gui_basics
 
-  windowsLibs:      userenv
+  windowsLibs:      bcrypt ntdll userenv ws2_32 dbghelp synchronization
 
  END_JUCE_MODULE_DECLARATION
 

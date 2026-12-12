@@ -21,6 +21,9 @@ namespace jb
 namespace Resvg
 {
 
+namespace
+{
+
 // Helper function to cast our public enum classes into the resvg enum types
 template <typename DstEnumType, typename SrcEnumClassType>
 constexpr DstEnumType to (SrcEnumClassType src)
@@ -113,7 +116,7 @@ void swapRB (uint8_t* data, int64_t numBytes)
 #endif
 
 // Internal function to perform the actual rendering behind the various RenderTree::render functions
-juce::Image renderTree (resvg_render_tree* tree, resvg_fit_to fit, juce::Colour backgroundColour, juce::Rectangle<int>&& imageBounds)
+juce::Image renderTree (resvg_render_tree* tree, float scale, juce::Colour backgroundColour, juce::Rectangle<int>&& imageBounds)
 {
     // Before rendering an SVG you need to have successfully loaded one into the tree
     jassert (tree != nullptr);
@@ -125,34 +128,55 @@ juce::Image renderTree (resvg_render_tree* tree, resvg_fit_to fit, juce::Colour 
 
     image.clear (imageBounds, swapRB (backgroundColour));
 
-    juce::Image::BitmapData dstData (image, 0, 0, w, h, juce::Image::BitmapData::ReadWriteMode::writeOnly);
+    juce::Image::BitmapData dstData (image, 0, 0, w, h, juce::Image::BitmapData::ReadWriteMode::readWrite);
 
-    resvg_render (tree, fit,
-                  static_cast<uint32_t> (w),
-                  static_cast<uint32_t> (h),
-                  reinterpret_cast<char*> (dstData.data));
+    auto transform = resvg_transform_identity();
+    transform.a = scale;
+    transform.d = scale;
 
-    // Red and blue components have to be swapped since resvg orders them differently compared to juce
-    swapRB (dstData.data, static_cast<int64_t> (w) * static_cast<int64_t> (h));
+    const auto numPixels = static_cast<int64_t> (w) * static_cast<int64_t> (h);
+    const auto packedLineStride = w * static_cast<int> (bytesPerPixel);
+
+    if (dstData.lineStride == packedLineStride && dstData.pixelStride == bytesPerPixel)
+    {
+        resvg_render (tree, transform, static_cast<uint32_t> (w), static_cast<uint32_t> (h), reinterpret_cast<char*> (dstData.data));
+
+        // Red and blue components have to be swapped since resvg orders them differently compared to juce
+        swapRB (dstData.data, numPixels);
+    }
+    else
+    {
+        // resvg expects a tightly packed pixmap, which is not guaranteed for all native image types (e.g. Direct2D).
+        // In that case we render into a packed intermediate buffer and copy the lines over.
+        jassert (dstData.pixelStride == bytesPerPixel);
+
+        juce::HeapBlock<uint8_t> packed (static_cast<size_t> (numPixels * bytesPerPixel));
+
+        for (int y = 0; y < h; ++y)
+            std::memcpy (packed + y * packedLineStride, dstData.getLinePointer (y), static_cast<size_t> (packedLineStride));
+
+        resvg_render (tree, transform, static_cast<uint32_t> (w), static_cast<uint32_t> (h), reinterpret_cast<char*> (packed.get()));
+
+        swapRBnonSIMD (packed, numPixels);
+
+        for (int y = 0; y < h; ++y)
+            std::memcpy (dstData.getLinePointer (y), packed + y * packedLineStride, static_cast<size_t> (packedLineStride));
+    }
 
     return image;
 }
 
-juce::Image renderTree (resvg_render_tree* tree, resvg_fit_to fit, juce::Colour backgroundColour)
+juce::Image renderTree (resvg_render_tree* tree, float scale, juce::Colour backgroundColour)
 {
     // Before rendering an SVG you need to have successfully loaded one into the tree
     jassert (tree != nullptr);
 
-    auto imageSize = resvg_get_image_size (tree);
+    const auto imageSize = resvg_get_image_size (tree);
 
-    if (fit.type == RESVG_FIT_TO_ZOOM)
-    {
-        imageSize.width *= fit.value;
-        imageSize.height *= fit.value;
-    }
-
-    return renderTree (tree, fit, backgroundColour, juce::Rectangle<double> (imageSize.width, imageSize.height).toNearestIntEdges());
+    return renderTree (tree, scale, backgroundColour, juce::Rectangle<float> (imageSize.width * scale, imageSize.height * scale).toNearestIntEdges());
 }
+
+} // namespace
 
 void initLog()
 {
@@ -165,7 +189,7 @@ RenderTree::RenderTree ()
     jassert (options != nullptr);
 }
 
-RenderTree::RenderTree (double dpi) : RenderTree()
+RenderTree::RenderTree (float dpi) : RenderTree()
 {
     resvg_options_set_dpi ((resvg_options*) options, dpi);
 }
@@ -257,41 +281,27 @@ float RenderTree::getAspectRatio()
 
 juce::Image RenderTree::render (juce::Colour backgroundColour)
 {
-    resvg_fit_to fit { resvg_fit_to_type::RESVG_FIT_TO_ORIGINAL, 1.0f };
-    return renderTree ((resvg_render_tree*) tree, fit, backgroundColour);
+    return renderTree ((resvg_render_tree*) tree, 1.0f, backgroundColour);
 }
 
 juce::Image RenderTree::render (float zoomFactor, juce::Colour backgroundColour)
 {
-    resvg_fit_to fit { resvg_fit_to_type::RESVG_FIT_TO_ZOOM, zoomFactor };
-    return renderTree ((resvg_render_tree*) tree, fit, backgroundColour);
+    return renderTree ((resvg_render_tree*) tree, zoomFactor, backgroundColour);
 }
 
 juce::Image RenderTree::render (juce::Rectangle<float> dstSize, juce::Colour backgroundColour)
 {
-    auto dstAspectRatio = dstSize.getAspectRatio();
-    auto srcAspectRatio = getAspectRatio();
+    // Before rendering an SVG you need to have successfully loaded one into the tree
+    jassert (tree != nullptr);
 
-    resvg_fit_to fit;
-    if (srcAspectRatio < dstAspectRatio)
-    {
-        // The source image is wider than the destination image --> fit to height
-        fit.type = RESVG_FIT_TO_HEIGHT;
-        fit.value = dstSize.getHeight();
+    const auto srcSize = resvg_get_image_size ((resvg_render_tree*) tree);
 
-        dstSize.setWidth (fit.value * srcAspectRatio);
-    }
-    else
-    {
-        fit.type = RESVG_FIT_TO_WIDTH;
-        fit.value = dstSize.getWidth();
+    // Scale to fit the destination while preserving the aspect ratio of the SVG
+    const auto scale = std::min (dstSize.getWidth() / srcSize.width, dstSize.getHeight() / srcSize.height);
 
-        dstSize.setHeight (fit.value / srcAspectRatio);
-    }
+    jassert (scale > 0.0f);
 
-    jassert (fit.value >= 1.0f);
-
-    return renderTree ((resvg_render_tree*) tree, fit, backgroundColour, dstSize.toNearestIntEdges());
+    return renderTree ((resvg_render_tree*) tree, scale, backgroundColour);
 }
 }
 }
