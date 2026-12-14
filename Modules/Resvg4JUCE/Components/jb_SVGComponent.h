@@ -62,7 +62,7 @@ public:
 
     void resized() override
     {
-        auto displayScale = juce::Desktop::getInstance().getDisplays().getDisplayForPoint (getBounds().getCentre())->scale;
+        auto displayScale = juce::Desktop::getInstance().getDisplays().getDisplayForPoint (getBounds().getCentre().toFloat())->scale;
         auto componentScale = getApproximateScaleFactorForComponent (this);
 
         auto newImageBounds = getLocalBounds().toFloat() * displayScale * componentScale;
